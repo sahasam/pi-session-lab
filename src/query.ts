@@ -28,12 +28,20 @@ interface SessionFile {
   entries: EntryRecord[];
 }
 
+interface ParsedDelegationReceipt {
+  producerSessionId: string;
+  producerEntryId: string;
+  childRunId: string;
+  receiptStatus: ReceiptStatus;
+}
+
 interface AnalyzedSession {
   session: SessionFile;
   parent: SessionFile | null;
   kind: LineageKind;
   copiedEntryIds: string[];
   delegation: DelegationLinkage | null;
+  receipt: ParsedDelegationReceipt | null;
   runId: string;
 }
 
@@ -112,55 +120,92 @@ function sessionRunId(sessionId: string): string {
   return `${sessionId}#run-1`;
 }
 
+function canonicalEntryForCopyMatch(raw: Record<string, unknown>): string {
+  const comparable: Record<string, unknown> = { ...raw };
+  delete comparable.parentId;
+  return canonicalJson(comparable);
+}
+
 function findCopiedEntryIds(session: SessionFile, parent: SessionFile | null): string[] {
   if (!parent) return [];
-  const parentEntries = new Map(parent.entries.map((entry) => [entry.id, canonicalJson(entry.raw)]));
+  const parentEntries = new Map(
+    parent.entries.map((entry) => [entry.id, canonicalEntryForCopyMatch(entry.raw)]),
+  );
   const copied: string[] = [];
   for (const entry of session.entries) {
-    if (parentEntries.get(entry.id) === canonicalJson(entry.raw)) {
+    if (parentEntries.get(entry.id) === canonicalEntryForCopyMatch(entry.raw)) {
       copied.push(entry.id);
     }
   }
   return copied;
 }
 
-function findDelegation(
+function readReceiptStatus(entry: EntryRecord): ReceiptStatus {
+  const data = isObject(entry.raw.data) ? entry.raw.data : {};
+  const receipt = isObject(data.receipt) ? data.receipt : {};
+  return receipt.status === "complete" ? "complete" : "incomplete";
+}
+
+function readDelegationReceipt(
   session: SessionFile,
-  parent: SessionFile | null,
   copiedEntryIds: string[],
-): DelegationLinkage | null {
+): ParsedDelegationReceipt | null {
   const copied = new Set(copiedEntryIds);
-  const receiptEntry = session.entries.find(
+  const receiptEntries = session.entries.filter(
     (entry) =>
       !copied.has(entry.id) && entry.type === "custom" && entry.raw.customType === DELEGATION_CUSTOM_TYPE,
   );
-  if (!receiptEntry) return null;
+  if (receiptEntries.length === 0) return null;
 
+  const receiptEntry = receiptEntries[0];
   const data = isObject(receiptEntry.raw.data) ? receiptEntry.raw.data : {};
   const producer = isObject(data.producer) ? data.producer : {};
   const receipt = isObject(data.receipt) ? data.receipt : {};
   const producerSessionId = typeof producer.sessionId === "string" ? producer.sessionId : "";
   const producerEntryId = typeof producer.entryId === "string" ? producer.entryId : "";
-  if (producerSessionId.length === 0 || producerEntryId.length === 0) return null;
-  if (!parent) return null;
-  if (parent.sessionId !== producerSessionId) return null;
-  if (!parent.entries.some((entry) => entry.id === producerEntryId)) return null;
-
   const receiptRunId =
     typeof receipt.runId === "string" && receipt.runId.length > 0
       ? receipt.runId
       : sessionRunId(session.sessionId);
-  const receiptStatus: ReceiptStatus = receipt.status === "complete" ? "complete" : "incomplete";
+  const receiptStatus: ReceiptStatus = receiptEntries.every(
+    (entry) => readReceiptStatus(entry) === "complete",
+  )
+    ? "complete"
+    : "incomplete";
   return { producerSessionId, producerEntryId, childRunId: receiptRunId, receiptStatus };
 }
+
+function verifyDelegationLinkage(
+  receipt: ParsedDelegationReceipt | null,
+  parent: SessionFile | null,
+): DelegationLinkage | null {
+  if (!receipt) return null;
+  if (receipt.producerSessionId.length === 0 || receipt.producerEntryId.length === 0) return null;
+  if (!parent) return null;
+  if (parent.sessionId !== receipt.producerSessionId) return null;
+  if (!parent.entries.some((entry) => entry.id === receipt.producerEntryId)) return null;
+  return {
+    producerSessionId: receipt.producerSessionId,
+    producerEntryId: receipt.producerEntryId,
+    childRunId: receipt.childRunId,
+    receiptStatus: receipt.receiptStatus,
+  };
+}
+
+const PARENT_SESSION_UNAVAILABLE_REASON =
+  "parent session is unavailable; copied history cannot be verified";
 
 function computeUsage(
   session: SessionFile,
   copiedEntryIds: string[],
-  delegation: DelegationLinkage | null,
+  receipt: ParsedDelegationReceipt | null,
+  parentAvailable: boolean,
 ): UsageResolution {
-  if (delegation?.receiptStatus === "incomplete") {
+  if (receipt && receipt.receiptStatus !== "complete") {
     return { status: "unresolved", reason: "delegation receipt is incomplete" };
+  }
+  if (session.parentSession && !parentAvailable) {
+    return { status: "unresolved", reason: PARENT_SESSION_UNAVAILABLE_REASON };
   }
   const copied = new Set(copiedEntryIds);
   const tokens = emptyTokens();
@@ -212,10 +257,11 @@ export function readSessionRuns(fixtureDir: string): SessionRunsReadModel {
       ? (sessionsByAbsolutePath.get(path.resolve(fixtureDir, session.parentSession)) ?? null)
       : null;
     const copiedEntryIds = findCopiedEntryIds(session, parent);
-    const delegation = findDelegation(session, parent, copiedEntryIds);
+    const receipt = readDelegationReceipt(session, copiedEntryIds);
+    const delegation = verifyDelegationLinkage(receipt, parent);
     const kind: LineageKind = delegation ? "delegated-child" : session.parentSession ? "fork" : "ordinary";
     const runId = delegation ? delegation.childRunId : sessionRunId(session.sessionId);
-    return { session, parent, kind, copiedEntryIds, delegation, runId };
+    return { session, parent, kind, copiedEntryIds, delegation, receipt, runId };
   });
 
   const runIdBySessionId = new Map(analyzed.map((item) => [item.session.sessionId, item.runId]));
@@ -243,7 +289,7 @@ export function readSessionRuns(fixtureDir: string): SessionRunsReadModel {
       sessionId: item.session.sessionId,
       sessionFile: item.session.sessionFile,
       lineage: { kind: item.kind, parentRunId },
-      usage: computeUsage(item.session, item.copiedEntryIds, item.delegation),
+      usage: computeUsage(item.session, item.copiedEntryIds, item.receipt, item.parent !== null),
       excludedRollupEntryIds: findRollupEntryIds(item.session, item.copiedEntryIds),
     });
   }

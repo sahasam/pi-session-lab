@@ -285,6 +285,30 @@ test("incomplete receipt: usage stays explicitly unresolved and is never zero", 
   assert.equal(Object.hasOwn(run.usage, "modelCalls"), false);
 });
 
+test("corpus-wide resolved usage totals 668 tokens across 7 model calls", () => {
+  const model = readSessionRuns(FIXTURE_DIR);
+  let totalTokens = 0;
+  let totalModelCalls = 0;
+  const unresolvedSessionFiles: string[] = [];
+  for (const run of model.runs) {
+    if (run.usage.status === "unresolved") {
+      unresolvedSessionFiles.push(run.sessionFile);
+      continue;
+    }
+    totalTokens += run.usage.tokens.totalTokens;
+    totalModelCalls += run.usage.modelCalls;
+  }
+  // Hand-computed from fixtures/lineage:
+  // tokens: ordinary 65+48=113, parent 135+200=335, fork 50,
+  // copied-history 0, delegated-child 95+75=170, incomplete unresolved.
+  // 113+335+50+0+170 = 668 resolved tokens.
+  // model calls: ordinary 2, parent 2, fork 1, copied-history 0,
+  // delegated-child 2, incomplete unresolved. 2+2+1+0+2 = 7 calls.
+  assert.equal(totalTokens, 668);
+  assert.equal(totalModelCalls, 7);
+  assert.deepEqual(unresolvedSessionFiles, ["incomplete-receipt.jsonl"]);
+});
+
 test("fixture corpus covers all five cases in deterministic session/run order", () => {
   const model = readSessionRuns(FIXTURE_DIR);
   const sessionFiles = [
