@@ -2,6 +2,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import {
   RECORD_SCHEMA_VERSION,
+  type DelegationLinkage,
+  type LineageKind,
   type RunRecord,
   type SessionRecord,
   type SessionRunsReadModel,
@@ -16,10 +18,20 @@ interface EntryRecord {
 }
 
 interface SessionFile {
+  absolutePath: string;
   sessionFile: string;
   sessionId: string;
   parentSession: string | null;
   entries: EntryRecord[];
+}
+
+interface AnalyzedSession {
+  session: SessionFile;
+  parent: SessionFile | null;
+  kind: LineageKind;
+  copiedEntryIds: string[];
+  delegation: DelegationLinkage | null;
+  runId: string;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -37,7 +49,8 @@ function parseJsonlFile(filePath: string): unknown[] {
 }
 
 function readSessionFile(fixtureDir: string, sessionFile: string): SessionFile {
-  const records = parseJsonlFile(path.join(fixtureDir, sessionFile));
+  const absolutePath = path.resolve(fixtureDir, sessionFile);
+  const records = parseJsonlFile(absolutePath);
   const header = records[0];
   if (!isObject(header) || header.type !== "session" || typeof header.id !== "string") {
     throw new Error(`Fixture ${sessionFile} does not start with a Pi session header`);
@@ -50,7 +63,7 @@ function readSessionFile(fixtureDir: string, sessionFile: string): SessionFile {
     entries.push({ type: record.type, id: record.id, raw: record });
   }
   const parentSession = typeof header.parentSession === "string" ? header.parentSession : null;
-  return { sessionFile, sessionId: header.id, parentSession, entries };
+  return { absolutePath, sessionFile, sessionId: header.id, parentSession, entries };
 }
 
 function emptyTokens(): TokenTotals {
@@ -81,28 +94,68 @@ function readUsage(value: unknown): TokenTotals | null {
   return { input, output, cacheRead, cacheWrite, totalTokens };
 }
 
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (isObject(value)) {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
 function sessionRunId(sessionId: string): string {
   return `${sessionId}#run-1`;
 }
 
-function computeUsage(session: SessionFile): UsageResolution {
+function findCopiedEntryIds(session: SessionFile, parent: SessionFile | null): string[] {
+  if (!parent) return [];
+  const parentEntries = new Map(parent.entries.map((entry) => [entry.id, canonicalJson(entry.raw)]));
+  const copied: string[] = [];
+  for (const entry of session.entries) {
+    if (parentEntries.get(entry.id) === canonicalJson(entry.raw)) {
+      copied.push(entry.id);
+    }
+  }
+  return copied;
+}
+
+function computeUsage(session: SessionFile, copiedEntryIds: string[]): UsageResolution {
+  const copied = new Set(copiedEntryIds);
   const tokens = emptyTokens();
   let modelCalls = 0;
   for (const entry of session.entries) {
+    if (copied.has(entry.id)) continue;
     if (entry.type !== "message") continue;
     const message = entry.raw.message;
-    if (!isObject(message) || message.role !== "assistant") continue;
-    const usage = readUsage(message.usage);
-    if (!usage) {
-      return {
-        status: "unresolved",
-        reason: `assistant entry ${entry.id} has no complete usage`,
-      };
+    if (!isObject(message)) continue;
+    if (message.role === "assistant") {
+      const usage = readUsage(message.usage);
+      if (!usage) {
+        return {
+          status: "unresolved",
+          reason: `assistant entry ${entry.id} has no complete usage`,
+        };
+      }
+      modelCalls += 1;
+      addTokens(tokens, usage);
     }
-    modelCalls += 1;
-    addTokens(tokens, usage);
   }
   return { status: "resolved", modelCalls, tokens };
+}
+
+function findRollupEntryIds(session: SessionFile, copiedEntryIds: string[]): string[] {
+  const copied = new Set(copiedEntryIds);
+  const rollups: string[] = [];
+  for (const entry of session.entries) {
+    if (copied.has(entry.id) || entry.type !== "message") continue;
+    const message = entry.raw.message;
+    if (isObject(message) && message.role === "toolResult" && readUsage(message.usage)) {
+      rollups.push(entry.id);
+    }
+  }
+  return rollups;
 }
 
 export function readSessionRuns(fixtureDir: string): SessionRunsReadModel {
@@ -111,33 +164,48 @@ export function readSessionRuns(fixtureDir: string): SessionRunsReadModel {
     .map((entry) => entry.name)
     .sort();
 
-  const sessions: SessionRecord[] = [];
-  const runs: RunRecord[] = [];
-  for (const sessionFile of files) {
-    const session = readSessionFile(fixtureDir, sessionFile);
+  const sessions = files.map((sessionFile) => readSessionFile(fixtureDir, sessionFile));
+  const sessionsByAbsolutePath = new Map(sessions.map((session) => [session.absolutePath, session]));
+
+  const analyzed: AnalyzedSession[] = sessions.map((session) => {
+    const parent = session.parentSession
+      ? (sessionsByAbsolutePath.get(path.resolve(fixtureDir, session.parentSession)) ?? null)
+      : null;
+    const copiedEntryIds = findCopiedEntryIds(session, parent);
+    const delegation: DelegationLinkage | null = null;
+    const kind: LineageKind = delegation ? "delegated-child" : session.parentSession ? "fork" : "ordinary";
     const runId = sessionRunId(session.sessionId);
-    sessions.push({
+    return { session, parent, kind, copiedEntryIds, delegation, runId };
+  });
+
+  const runIdBySessionId = new Map(analyzed.map((item) => [item.session.sessionId, item.runId]));
+
+  const sessionRecords: SessionRecord[] = [];
+  const runRecords: RunRecord[] = [];
+  for (const item of analyzed) {
+    const parentRunId = item.parent ? (runIdBySessionId.get(item.parent.sessionId) ?? null) : null;
+    sessionRecords.push({
       schemaVersion: RECORD_SCHEMA_VERSION,
-      sessionId: session.sessionId,
-      sessionFile: session.sessionFile,
+      sessionId: item.session.sessionId,
+      sessionFile: item.session.sessionFile,
       lineage: {
-        kind: "ordinary",
-        parentSessionId: null,
-        parentSessionFile: null,
-        delegation: null,
-        copiedEntryIds: [],
+        kind: item.kind,
+        parentSessionId: item.parent?.sessionId ?? null,
+        parentSessionFile: item.parent?.sessionFile ?? item.session.parentSession,
+        delegation: item.delegation,
+        copiedEntryIds: item.copiedEntryIds,
       },
-      runIds: [runId],
+      runIds: [item.runId],
     });
-    runs.push({
+    runRecords.push({
       schemaVersion: RECORD_SCHEMA_VERSION,
-      runId,
-      sessionId: session.sessionId,
-      sessionFile: session.sessionFile,
-      lineage: { kind: "ordinary", parentRunId: null },
-      usage: computeUsage(session),
-      excludedRollupEntryIds: [],
+      runId: item.runId,
+      sessionId: item.session.sessionId,
+      sessionFile: item.session.sessionFile,
+      lineage: { kind: item.kind, parentRunId },
+      usage: computeUsage(item.session, item.copiedEntryIds),
+      excludedRollupEntryIds: findRollupEntryIds(item.session, item.copiedEntryIds),
     });
   }
-  return { schemaVersion: RECORD_SCHEMA_VERSION, sessions, runs };
+  return { schemaVersion: RECORD_SCHEMA_VERSION, sessions: sessionRecords, runs: runRecords };
 }
