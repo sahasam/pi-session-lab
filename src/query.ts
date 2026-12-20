@@ -4,12 +4,15 @@ import {
   RECORD_SCHEMA_VERSION,
   type DelegationLinkage,
   type LineageKind,
+  type ReceiptStatus,
   type RunRecord,
   type SessionRecord,
   type SessionRunsReadModel,
   type TokenTotals,
   type UsageResolution,
 } from "./record.ts";
+
+const DELEGATION_CUSTOM_TYPE = "pi-session-lab.delegation";
 
 interface EntryRecord {
   type: string;
@@ -121,7 +124,44 @@ function findCopiedEntryIds(session: SessionFile, parent: SessionFile | null): s
   return copied;
 }
 
-function computeUsage(session: SessionFile, copiedEntryIds: string[]): UsageResolution {
+function findDelegation(
+  session: SessionFile,
+  parent: SessionFile | null,
+  copiedEntryIds: string[],
+): DelegationLinkage | null {
+  const copied = new Set(copiedEntryIds);
+  const receiptEntry = session.entries.find(
+    (entry) =>
+      !copied.has(entry.id) && entry.type === "custom" && entry.raw.customType === DELEGATION_CUSTOM_TYPE,
+  );
+  if (!receiptEntry) return null;
+
+  const data = isObject(receiptEntry.raw.data) ? receiptEntry.raw.data : {};
+  const producer = isObject(data.producer) ? data.producer : {};
+  const receipt = isObject(data.receipt) ? data.receipt : {};
+  const producerSessionId = typeof producer.sessionId === "string" ? producer.sessionId : "";
+  const producerEntryId = typeof producer.entryId === "string" ? producer.entryId : "";
+  if (producerSessionId.length === 0 || producerEntryId.length === 0) return null;
+  if (!parent) return null;
+  if (parent.sessionId !== producerSessionId) return null;
+  if (!parent.entries.some((entry) => entry.id === producerEntryId)) return null;
+
+  const receiptRunId =
+    typeof receipt.runId === "string" && receipt.runId.length > 0
+      ? receipt.runId
+      : sessionRunId(session.sessionId);
+  const receiptStatus: ReceiptStatus = receipt.status === "complete" ? "complete" : "incomplete";
+  return { producerSessionId, producerEntryId, childRunId: receiptRunId, receiptStatus };
+}
+
+function computeUsage(
+  session: SessionFile,
+  copiedEntryIds: string[],
+  delegation: DelegationLinkage | null,
+): UsageResolution {
+  if (delegation?.receiptStatus === "incomplete") {
+    return { status: "unresolved", reason: "delegation receipt is incomplete" };
+  }
   const copied = new Set(copiedEntryIds);
   const tokens = emptyTokens();
   let modelCalls = 0;
@@ -172,9 +212,9 @@ export function readSessionRuns(fixtureDir: string): SessionRunsReadModel {
       ? (sessionsByAbsolutePath.get(path.resolve(fixtureDir, session.parentSession)) ?? null)
       : null;
     const copiedEntryIds = findCopiedEntryIds(session, parent);
-    const delegation: DelegationLinkage | null = null;
+    const delegation = findDelegation(session, parent, copiedEntryIds);
     const kind: LineageKind = delegation ? "delegated-child" : session.parentSession ? "fork" : "ordinary";
-    const runId = sessionRunId(session.sessionId);
+    const runId = delegation ? delegation.childRunId : sessionRunId(session.sessionId);
     return { session, parent, kind, copiedEntryIds, delegation, runId };
   });
 
@@ -203,7 +243,7 @@ export function readSessionRuns(fixtureDir: string): SessionRunsReadModel {
       sessionId: item.session.sessionId,
       sessionFile: item.session.sessionFile,
       lineage: { kind: item.kind, parentRunId },
-      usage: computeUsage(item.session, item.copiedEntryIds),
+      usage: computeUsage(item.session, item.copiedEntryIds, item.delegation),
       excludedRollupEntryIds: findRollupEntryIds(item.session, item.copiedEntryIds),
     });
   }

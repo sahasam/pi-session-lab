@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readSessionRuns, RECORD_SCHEMA_VERSION } from "../src/index.ts";
@@ -172,4 +173,167 @@ test("copied history: ancestor entries are not a new model call and add no usage
     },
     excludedRollupEntryIds: [],
   });
+});
+
+test("delegated child: producer receipt proves delegation and new child usage is counted", () => {
+  const model = readSessionRuns(FIXTURE_DIR);
+  const session = model.sessions.find((entry) => entry.sessionFile === "delegated-child.jsonl");
+  assert.ok(session);
+  assert.deepEqual(session, {
+    schemaVersion: 1,
+    sessionId: "22222222-2222-4222-8222-222222222222",
+    sessionFile: "delegated-child.jsonl",
+    lineage: {
+      kind: "delegated-child",
+      parentSessionId: "11111111-1111-4111-8111-111111111111",
+      parentSessionFile: "parent-session.jsonl",
+      delegation: {
+        producerSessionId: "11111111-1111-4111-8111-111111111111",
+        producerEntryId: "p4",
+        childRunId: "run-child-1",
+        receiptStatus: "complete",
+      },
+      copiedEntryIds: ["p1", "p2", "p3", "p4"],
+    },
+    runIds: ["run-child-1"],
+  });
+
+  const run = model.runs.find((entry) => entry.sessionId === session.sessionId);
+  assert.ok(run);
+  // Hand-computed from delegated-child.jsonl:
+  // p1..p4 are copied from parent-session.jsonl, so their p2 (135) and p4
+  // (200) usage is not a new model call here.
+  // c3: input 80, output 10, cacheRead 5, cacheWrite 0, totalTokens 95
+  // c5: input 60, output 15, cacheRead 0, cacheWrite 0, totalTokens 75
+  // input 80+60=140, output 10+15=25, cacheRead 5+0=5, cacheWrite 0,
+  // totalTokens 95+75=170, modelCalls 2.
+  assert.deepEqual(run, {
+    schemaVersion: 1,
+    runId: "run-child-1",
+    sessionId: "22222222-2222-4222-8222-222222222222",
+    sessionFile: "delegated-child.jsonl",
+    lineage: {
+      kind: "delegated-child",
+      parentRunId: "11111111-1111-4111-8111-111111111111#run-1",
+    },
+    usage: {
+      status: "resolved",
+      modelCalls: 2,
+      tokens: { input: 140, output: 25, cacheRead: 5, cacheWrite: 0, totalTokens: 170 },
+    },
+    excludedRollupEntryIds: [],
+  });
+});
+
+test("known parent and child token total counts every model call exactly once", () => {
+  const model = readSessionRuns(FIXTURE_DIR);
+  const parent = model.runs.find((entry) => entry.sessionFile === "parent-session.jsonl");
+  const child = model.runs.find((entry) => entry.sessionFile === "delegated-child.jsonl");
+  assert.ok(parent);
+  assert.ok(child);
+  if (parent.usage.status !== "resolved" || child.usage.status !== "resolved") {
+    assert.fail("expected resolved parent and child usage");
+  }
+  // Parent own: p2 135 + p4 200 = 335. Child new: c3 95 + c5 75 = 170.
+  // 335 + 170 = 505 tokens across 2 + 2 = 4 model calls.
+  // The parent's p5 rollup (170) and the child's copied p1..p4 (p2+p4=335)
+  // are already represented and must not be added again.
+  assert.equal(parent.usage.tokens.totalTokens + child.usage.tokens.totalTokens, 505);
+  assert.equal(parent.usage.modelCalls + child.usage.modelCalls, 4);
+});
+
+test("incomplete receipt: usage stays explicitly unresolved and is never zero", () => {
+  const model = readSessionRuns(FIXTURE_DIR);
+  const session = model.sessions.find((entry) => entry.sessionFile === "incomplete-receipt.jsonl");
+  assert.ok(session);
+  assert.deepEqual(session, {
+    schemaVersion: 1,
+    sessionId: "55555555-5555-4555-8555-555555555555",
+    sessionFile: "incomplete-receipt.jsonl",
+    lineage: {
+      kind: "delegated-child",
+      parentSessionId: "11111111-1111-4111-8111-111111111111",
+      parentSessionFile: "parent-session.jsonl",
+      delegation: {
+        producerSessionId: "11111111-1111-4111-8111-111111111111",
+        producerEntryId: "p4",
+        childRunId: "run-child-incomplete",
+        receiptStatus: "incomplete",
+      },
+      copiedEntryIds: [],
+    },
+    runIds: ["run-child-incomplete"],
+  });
+
+  const run = model.runs.find((entry) => entry.sessionId === session.sessionId);
+  assert.ok(run);
+  // Hand-computed from incomplete-receipt.jsonl: the receipt is incomplete and
+  // the child has no recorded assistant usage. That must be unresolved, never 0.
+  assert.deepEqual(run, {
+    schemaVersion: 1,
+    runId: "run-child-incomplete",
+    sessionId: "55555555-5555-4555-8555-555555555555",
+    sessionFile: "incomplete-receipt.jsonl",
+    lineage: {
+      kind: "delegated-child",
+      parentRunId: "11111111-1111-4111-8111-111111111111#run-1",
+    },
+    usage: { status: "unresolved", reason: "delegation receipt is incomplete" },
+    excludedRollupEntryIds: [],
+  });
+  assert.equal(Object.hasOwn(run.usage, "tokens"), false);
+  assert.equal(Object.hasOwn(run.usage, "modelCalls"), false);
+});
+
+test("fixture corpus covers all five cases in deterministic session/run order", () => {
+  const model = readSessionRuns(FIXTURE_DIR);
+  const sessionFiles = [
+    "copied-history.jsonl",
+    "delegated-child.jsonl",
+    "forked-session.jsonl",
+    "incomplete-receipt.jsonl",
+    "ordinary-session.jsonl",
+    "parent-session.jsonl",
+  ];
+  assert.deepEqual(
+    model.sessions.map((entry) => entry.sessionFile),
+    sessionFiles,
+  );
+  assert.deepEqual(
+    model.runs.map((entry) => entry.sessionFile),
+    sessionFiles,
+  );
+
+  const sessionByFile = new Map(model.sessions.map((entry) => [entry.sessionFile, entry]));
+  assert.equal(sessionByFile.get("ordinary-session.jsonl")?.lineage.kind, "ordinary");
+  assert.equal(sessionByFile.get("delegated-child.jsonl")?.lineage.kind, "delegated-child");
+  assert.equal(sessionByFile.get("forked-session.jsonl")?.lineage.kind, "fork");
+  assert.equal(sessionByFile.get("forked-session.jsonl")?.lineage.delegation, null);
+  assert.deepEqual(sessionByFile.get("copied-history.jsonl")?.lineage.copiedEntryIds, [
+    "p1",
+    "p2",
+    "p3",
+    "p4",
+  ]);
+  assert.equal(sessionByFile.get("incomplete-receipt.jsonl")?.lineage.delegation?.receiptStatus, "incomplete");
+
+  const copiedRun = model.runs.find((entry) => entry.sessionFile === "copied-history.jsonl");
+  assert.ok(copiedRun);
+  if (copiedRun.usage.status !== "resolved") assert.fail("expected resolved copied-history usage");
+  assert.equal(copiedRun.usage.modelCalls, 0);
+
+  const incompleteRun = model.runs.find((entry) => entry.sessionFile === "incomplete-receipt.jsonl");
+  assert.equal(incompleteRun?.usage.status, "unresolved");
+});
+
+test("query is a pure reader and does not write into the fixture directory", () => {
+  const snapshot = () =>
+    new Map(
+      readdirSync(FIXTURE_DIR)
+        .sort()
+        .map((name) => [name, readFileSync(path.join(FIXTURE_DIR, name), "utf8")]),
+    );
+  const before = snapshot();
+  readSessionRuns(FIXTURE_DIR);
+  assert.deepEqual(snapshot(), before);
 });
