@@ -23,9 +23,17 @@ installed globally.
 
 ## Development
 
-CI commands (`npm ci`, `npm run typecheck`, `npm test`) are established by the
-first feature PR and documented here once they exist. All work is checked
-against synthetic fixtures — no model calls and no credentials in tests.
+Requires Node.js 26 and npm. The same three commands run in CI on pull requests
+targeting `main`:
+
+```bash
+npm ci
+npm run typecheck
+npm test
+```
+
+All work is checked against synthetic fixtures — no model calls and no
+credentials in tests.
 
 ## License
 

@@ -1,0 +1,3 @@
+{"type":"session","version":3,"id":"eeeeeeee-0000-4000-8000-000000000005","timestamp":"2024-12-03T15:30:00.000Z","cwd":"/synthetic/pi-session-lab","parentSession":"edge-parent-session.jsonl"}
+{"type":"custom","id":"r1","parentId":null,"timestamp":"2024-12-03T15:30:01.000Z","customType":"pi-session-lab.delegation","data":{"producer":{"sessionId":"ffffffff-0000-4000-8000-000000000099","entryId":"e1"},"receipt":{"runId":"run-bad-linkage","status":"incomplete"}}}
+{"type":"message","id":"r2","parentId":"r1","timestamp":"2024-12-03T15:30:02.000Z","message":{"role":"user","content":"Run the delegated check.","timestamp":1733239802000}}
